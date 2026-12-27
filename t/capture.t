@@ -1,6 +1,6 @@
 use strict;
 
-use Test::More tests => 20;
+use Test::More tests => 21;
 
 use re::engine::PCRE2;
 
@@ -32,6 +32,8 @@ unless ("aoeuhtns" =~ /(.)(.)(.)(.)/g) {
     is($7, undef);
     is($8, undef);
 }
+
+is(join('|', "abc" =~ /(b)(c)/), 'b|c', 'captures returned in list context');
 
 SKIP: {
     skip "hangs" => 2;
