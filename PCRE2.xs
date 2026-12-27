@@ -394,6 +394,7 @@ PCRE2_exec(pTHX_ REGEXP * const rx, char *stringarg, char *strend,
     I32 rc;
     I32 i;
     int have_jit;
+    U32 options;
     PCRE2_SIZE *ovector;
     regexp * re = RegSV(rx);
     struct re_engine_pcre2_data *ridata = re->pprivate;
@@ -402,6 +403,12 @@ PCRE2_exec(pTHX_ REGEXP * const rx, char *stringarg, char *strend,
     /* TODO utf8 problem: if the subject turns out to be utf8 here, but the
        pattern was not compiled as utf8 aware, we'd need to recompile
        it here. See GH #15 */
+
+    /* minend is how far after stringarg the match must end. Perl uses this
+       after an empty match, to not get the same one again. */
+    options = re->intflags;
+    if (minend > 0)
+        options |= PCRE2_NOTEMPTY_ATSTART;
 
     pcre2_config_8(PCRE2_CONFIG_JIT, &have_jit);
     if (have_jit) {
@@ -423,7 +430,7 @@ PCRE2_exec(pTHX_ REGEXP * const rx, char *stringarg, char *strend,
             (PCRE2_SPTR8)strbeg,
             strend - strbeg,      /* length */
             stringarg - strbeg,   /* offset */
-            re->intflags & PUBLIC_JIT_MATCH_OPTIONS,
+            options & PUBLIC_JIT_MATCH_OPTIONS,
             ridata->match_data,           /* block for storing the result */
             match_context
         );
@@ -444,7 +451,7 @@ PCRE2_exec(pTHX_ REGEXP * const rx, char *stringarg, char *strend,
             (PCRE2_SPTR8)strbeg,
             strend - strbeg,      /* length */
             stringarg - strbeg,   /* offset */
-            re->intflags & PUBLIC_MATCH_OPTIONS,
+            options & PUBLIC_MATCH_OPTIONS,
             ridata->match_data,           /* block for storing the result */
             match_context
         );
