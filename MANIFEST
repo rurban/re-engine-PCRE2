@@ -8,6 +8,7 @@ PCRE2.xs
 README.md
 t/00-compile.t
 t/1-basic.t
+t/capture-modified.t
 t/capture.t
 t/config.t
 t/gh29-segv.t
