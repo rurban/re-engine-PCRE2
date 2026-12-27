@@ -617,9 +617,16 @@ PCRE2_free(pTHX_ REGEXP * const rx)
 void *
 PCRE2_dupe(pTHX_ REGEXP * const rx, CLONE_PARAMS *param)
 {
-    PERL_UNUSED_ARG(param);
     regexp *re = RegSV(rx);
-    return re->pprivate;
+    struct re_engine_pcre2_data *old = re->pprivate;
+    struct re_engine_pcre2_data *ridata = calloc(1, sizeof(struct re_engine_pcre2_data));
+    PERL_UNUSED_ARG(param);
+
+    /* The copy has no JIT code, and each thread needs its own match data */
+    ridata->ri = pcre2_code_copy(old->ri);
+    pcre2_jit_compile(ridata->ri, PCRE2_JIT_COMPLETE);
+    ridata->match_data = pcre2_match_data_create_from_pattern(ridata->ri, NULL);
+    return ridata;
 }
 
 SV *

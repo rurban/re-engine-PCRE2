@@ -23,6 +23,7 @@ t/s.t
 t/split-null.t
 t/split.t
 t/subexp.t
+t/threads.t
 t/unimport.t
 t/variable_expansion.t
 t/z_kwalitee.t
