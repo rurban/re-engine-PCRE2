@@ -112,6 +112,7 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
         /* options |= PCRE2_ANCHORED; */ /* no \g anchors yet */
         DEBUG_r(PerlIO_printf(Perl_debug_log,
             "anchored \"\\g\" at 0 fallback to core\n"));
+        free(ridata);
         return Perl_re_compile(aTHX_ pattern, flags);
     }
 
@@ -137,6 +138,7 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
         sv_catpvn(wrapped, "x", 1);
 # else
         Perl_ck_warner(aTHX_ packWARN(WARN_REGEXP), "/xx ignored by pcre2");
+        free(ridata);
         return Perl_re_compile(aTHX_ pattern, flags);
 # endif        
     }
@@ -178,6 +180,7 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
             /* XXX PCRE2 maketables if necessary */
           Perl_ck_warner(aTHX_ packWARN(WARN_REGEXP),
                "/l local charset option ignored by pcre2");
+          free(ridata);
           return Perl_re_compile(aTHX_ pattern, flags);
         }
     }
@@ -214,6 +217,7 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
                  "PCRE2 compilation failed at offset %u: %s (%d)\n",
                  (unsigned)erroffset, buf, errcode);
         }
+        free(ridata);
         return Perl_re_compile(aTHX_ pattern, flags);
     } else {
         ridata->match_data = pcre2_match_data_create_from_pattern(ridata->ri, NULL);
@@ -251,6 +255,9 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
 #else
     RX_WRAPPED(rx) = savepvn(SvPVX(wrapped), SvCUR(wrapped));
     RX_WRAPLEN(rx) = SvCUR(wrapped);
+#if PERL_VERSION < 18 || PERL_VERSION > 26 /* else perl keeps the pointer there */
+    SvLEN_set((SV*)rx, SvCUR(wrapped) + 1);
+#endif
 #endif
     DEBUG_r(sv_dump((SV*)rx));
 
