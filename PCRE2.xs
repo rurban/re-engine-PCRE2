@@ -380,6 +380,69 @@ PCRE2_op_comp(pTHX_ SV ** const patternp, int pat_count,
 }
 #endif
 
+/* Set the string that the capture variables read. Perl asks for a copy if the
+ * string could be modified while they are in use. Share the string buffer if
+ * possible, as a copy for each match takes quadratic time in a //g loop. */
+static void
+PCRE2_set_subject(pTHX_ REGEXP * const rx, SV * const sv, char * const strbeg,
+                  const STRLEN len, const U32 flags)
+{
+    regexp * const re = RegSV(rx);
+    bool want_copy = (flags & REXEC_COPY_STR) ? TRUE : FALSE;
+    char *copied = NULL;
+#ifdef PERL_ANY_COW
+    SV *shared = NULL;
+#endif
+
+#ifdef REXEC_BORROW_STR
+    /* Perl offers to track changes to the string, which we do not support */
+    if (flags & REXEC_BORROW_STR)
+        want_copy = TRUE;
+#endif
+
+#ifdef PERL_ANY_COW
+    if (want_copy && sv && SvPOK(sv) && SvPVX_const(sv) == strbeg
+        && SvCUR(sv) == len) {
+        shared = re->saved_copy;
+        if (shared && SvPVX_const(shared) == strbeg) {
+            SvREFCNT_inc_simple_void_NN(shared);
+        }
+        else if (SvCANCOW(sv)) {
+#ifdef sv_setsv_cow
+            shared = sv_setsv_cow(NULL, sv);
+#else
+            shared = newSV(0);
+            sv_setsv_flags(shared, sv,
+                SV_NOSTEAL|SV_COW_SHARED_HASH_KEYS|SV_COW_OTHER_PVS);
+            if (!SvPOK(shared) || SvPVX_const(shared) != strbeg) {
+                SvREFCNT_dec(shared);
+                shared = NULL;
+            }
+#endif
+        }
+        else {
+            shared = NULL;
+        }
+    }
+    if (want_copy && !shared)
+        copied = savepvn(strbeg, len);
+    SvREFCNT_dec(re->saved_copy);
+    re->saved_copy = shared;
+#else
+    if (want_copy)
+        copied = savepvn(strbeg, len);
+#endif
+
+    if (RX_MATCH_COPIED(rx)) {
+        Safefree(re->subbeg);
+        RX_MATCH_COPIED_off(rx);
+    }
+    if (copied)
+        RX_MATCH_COPIED_on(rx);
+    re->subbeg = copied ? copied : strbeg;
+    re->sublen = len;
+}
+
 I32
 #if PERL_VERSION < 20
 PCRE2_exec(pTHX_ REGEXP * const rx, char *stringarg, char *strend,
@@ -471,14 +534,15 @@ PCRE2_exec(pTHX_ REGEXP * const rx, char *stringarg, char *strend,
         return 0;
     }
 
-    re->sublen = strend - strbeg;
-    re->subbeg = savepvn(strbeg, re->sublen);
+    /* In a later iteration of //g perl may still be using the first copy */
+    if (!(flags & REXEC_NOT_FIRST))
+        PCRE2_set_subject(aTHX_ rx, sv, strbeg, strend - strbeg, flags);
 
     rc = pcre2_get_ovector_count(ridata->match_data);
     ovector = pcre2_get_ovector_pointer(ridata->match_data);
     DEBUG_r(PerlIO_printf(Perl_debug_log,
         "PCRE2 match \"%.*s\" =~ /%s/: found %d matches\n",
-        (int)re->sublen, strbeg, RX_WRAPPED(rx), rc-1));
+        (int)(strend - strbeg), strbeg, RX_WRAPPED(rx), rc-1));
     re->lastparen = rc - 1;
     re->lastcloseparen = rc -1;
     for (i = 0; i < rc; i++) {
