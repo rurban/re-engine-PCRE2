@@ -35,8 +35,7 @@ unless ("aoeuhtns" =~ /(.)(.)(.)(.)/g) {
 
 is(join('|', "abc" =~ /(b)(c)/), 'b|c', 'captures returned in list context');
 
-SKIP: {
-    skip "hangs" => 2;
+{
     my ($a, $b) = "ab" =~ /(.)/g;
     is($a, "a");
     is($b, "b");

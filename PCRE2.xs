@@ -420,7 +420,7 @@ PCRE2_exec(pTHX_ REGEXP * const rx, char *stringarg, char *strend,
         assert(ridata->match_data);
         rc = (I32)pcre2_jit_match(
             ri,
-            (PCRE2_SPTR8)stringarg,
+            (PCRE2_SPTR8)strbeg,
             strend - strbeg,      /* length */
             stringarg - strbeg,   /* offset */
             re->intflags & PUBLIC_JIT_MATCH_OPTIONS,
@@ -441,7 +441,7 @@ PCRE2_exec(pTHX_ REGEXP * const rx, char *stringarg, char *strend,
 
         rc = (I32)pcre2_match(
             ri,
-            (PCRE2_SPTR8)stringarg,
+            (PCRE2_SPTR8)strbeg,
             strend - strbeg,      /* length */
             stringarg - strbeg,   /* offset */
             re->intflags & PUBLIC_MATCH_OPTIONS,
@@ -480,7 +480,7 @@ PCRE2_exec(pTHX_ REGEXP * const rx, char *stringarg, char *strend,
 
         DEBUG_r(PerlIO_printf(Perl_debug_log,
             "match[%d]: \"%.*s\" [%d,%d]\n",
-            i, (int)(re->offs[i].end - re->offs[i].start), &stringarg[re->offs[i].start],
+            i, (int)(re->offs[i].end - re->offs[i].start), &strbeg[re->offs[i].start],
             (int)re->offs[i].start, (int)re->offs[i].end));
     }
 
