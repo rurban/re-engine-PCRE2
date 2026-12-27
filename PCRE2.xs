@@ -277,7 +277,7 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
     /* Check how many parens we need */
     (void)pcre2_pattern_info(ridata->ri, PCRE2_INFO_CAPTURECOUNT, &nparens);
     re->nparens = nparens;
-#if (PERL_VERSION >= 37 && PERL_SUBVERSION >= 8)
+#if (PERL_VERSION == 37 && PERL_SUBVERSION >= 8) || PERL_VERSION > 37
     /* this is used to support Branch Reset (?|(a)|(b)) style patterns.
      * The physical buffer layout may be larger than the logical layout
      */
