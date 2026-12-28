@@ -83,13 +83,7 @@ jobs:
           perl-version: ${{ matrix.perl-version }}
       - run: perl -V
       - name: install cpan deps
-        uses: perl-actions/install-with-cpm@8b1a9840b26cc3885ae2889749a48629be2501b0 # v1.9
-        with:
-          sudo: false
-          install: |
-            Devel::CheckLib
-            Data::Dumper
-            Test::More
+        run: cpanm --notest Devel::CheckLib Data::Dumper Test::More
       - run: perl Makefile.PL
       - run: make test
 
