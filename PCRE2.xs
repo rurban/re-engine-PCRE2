@@ -607,6 +607,8 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
     RX_WRAPLEN(rx) = SvCUR(wrapped);
 #if PERL_VERSION < 18 || PERL_VERSION > 26 /* else perl keeps the pointer there */
     SvLEN_set((SV*)rx, SvCUR(wrapped) + 1);
+    /* as perl, else it is "" when joined to a pattern before 5.18 */
+    SvPOK_on((SV*)rx);
 #endif
 #endif
     DEBUG_r(sv_dump((SV*)rx));
@@ -707,8 +709,10 @@ PCRE2_op_comp(pTHX_ SV ** const patternp, int pat_count,
                                       is_ours ? "pcre" : "plugin"));
                 if (!is_ours && !is_core) /* we can concat ours and core... */
                     can_concat = FALSE;
-                if (can_concat)
-                    sv_catsv(concat, sv);
+                if (can_concat) /* the REGEXP has no POK, it was "" */
+                    sv_catsv(concat, newSVpvn_flags(RX_WRAPPED((REGEXP*)sv),
+                                                    RX_WRAPLEN((REGEXP*)sv),
+                                                    SVs_TEMP | SvUTF8(sv)));
                 else if (!is_core) /* convert back to core for S_concat_pat */
                     *svp = (SV*)re_compile(sv, pm_flags);
             } else {

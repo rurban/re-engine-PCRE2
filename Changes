@@ -31,6 +31,7 @@ Revision history for re::engine::PCRE2
       and retry a match which exceeds a pcre2 limit with the core engine
       (GH #7). 40 of the 1996 core regression tests fail now, from 67
     - the methods crashed on 5.10, DEBUG_r always printed on -DDEBUGGING perls
+    - joined qr// objects like /$qr1$qr2/ were an empty pattern
     - t/1-basic.t: no experimental warning from core lookbehind (GH #32)
 
 0.17 Mon Sep  8 02:50:56 PM CEST 2025 rurban
