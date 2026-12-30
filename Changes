@@ -1,5 +1,17 @@
 Revision history for re::engine::PCRE2
 
+0.18 unreleased
+    - fix //g and s///g starting at the wrong offset (demerphq PR #42, GH #41)
+    - advance past empty matches in //g, s///g and split (demerphq PR #42)
+    - return captures in list context on perl 5.38 and later (demerphq PR #42)
+    - fix memory leak of the matched string copy, share it copy-on-write
+      where possible (demerphq PR #43)
+    - fix memory leak of the stringified pattern and of the private data on
+      fallback to the core engine (demerphq PR #43)
+    - fix crash with patterns shared with threads, requires pcre2 >= 10.22
+      (demerphq PR #43)
+    - CI: restore Linux perl downloads, use PCRE2 10.42 for perl 5.16-5.22
+
 0.17 Mon Sep  8 02:50:56 PM CEST 2025 rurban
     - use savepvn to copy the matched string (demerphq PR #40)
     - set up logical_parens on 5.37.8, and related fixes (demerphq PR #40)
