@@ -15,10 +15,18 @@
 #endif
 #include "PCRE2.h"
 #include "regcomp.h"
+#ifdef DEBUGGING
+/* With PERL_EXT_RE_BUILD DEBUG_r() would always print */
+# undef DEBUG_r
+# define DEBUG_r(a) STMT_START { if (DEBUG_r_TEST) { a; } } STMT_END
+#endif
 #undef USE_MATCH_CONTEXT
 
 #ifndef strEQc
 # define strEQc(s, c) strEQ(s, ("" c ""))
+#endif
+#ifndef cBOOL
+# define cBOOL(cbool) ((cbool) ? (bool)1 : (bool)0)
 #endif
 #ifndef PERL_STATIC_INLINE
 # define PERL_STATIC_INLINE static
@@ -49,6 +57,106 @@ static pcre2_jit_stack *get_jit_stack(void)
 }
 #endif
 
+static void
+PCRE2_free_data(struct re_engine_pcre2_data *ridata)
+{
+    pcre2_code_free(ridata->ri_bytes);
+    pcre2_code_free(ridata->ri_utf);
+    pcre2_match_data_free(ridata->match_data);
+    pcre2_compile_context_free(ridata->ccontext);
+    free(ridata);
+}
+
+/* Compile the pattern for subjects which are UTF-8 or not. It is converted
+ * to the encoding of the subject first. Returns NULL if that is not possible,
+ * with *errcodep 0, or if PCRE2 fails. */
+static pcre2_code *
+PCRE2_compile_for(pTHX_ struct re_engine_pcre2_data *ridata,
+                  const char *pat, STRLEN plen, const bool pat_utf8,
+                  const bool for_utf8, int *errcodep, PCRE2_SIZE *erroffsetp)
+{
+    U8 *converted = NULL;
+    STRLEN len = plen;
+    pcre2_code *code;
+
+    if (for_utf8 && !pat_utf8) {
+        converted = bytes_to_utf8((U8*)pat, &len);
+    } else if (!for_utf8 && pat_utf8) {
+        bool is_utf8 = TRUE;
+        converted = bytes_from_utf8((U8*)pat, &len, &is_utf8);
+        if (is_utf8) { /* characters above 255 */
+            *errcodep = 0;
+            *erroffsetp = 0;
+            ridata->bytes_state = PCRE2_CODE_FAILED;
+            return NULL;
+        }
+    }
+
+    code = pcre2_compile(
+        (PCRE2_SPTR8)(converted ? (char*)converted : pat), len,
+        for_utf8 ? ridata->utf_options : ridata->bytes_options,
+        errcodep, erroffsetp, ridata->ccontext);
+    if (converted && (const char*)converted != pat)
+        Safefree(converted);
+
+    if (for_utf8) {
+        ridata->ri_utf = code;
+        ridata->utf_state = code ? PCRE2_CODE_OK : PCRE2_CODE_FAILED;
+        /* no partial matches */
+        ridata->utf_jit = code && pcre2_jit_compile(code, PCRE2_JIT_COMPLETE) == 0;
+    } else {
+        ridata->ri_bytes = code;
+        ridata->bytes_state = code ? PCRE2_CODE_OK : PCRE2_CODE_FAILED;
+        ridata->bytes_jit = code && pcre2_jit_compile(code, PCRE2_JIT_COMPLETE) == 0;
+    }
+    return code;
+}
+
+/* Whether the pattern sets the /aa charset inline, like (?aa) or (?aia:...).
+   PCRE2 takes it for (?a), which still matches ASCII and non-ASCII characters
+   caselessly. A false positive only costs the fallback to the core engine. */
+static bool
+PCRE2_has_inline_aa(const char *s, const STRLEN len)
+{
+    const char * const e = s + len;
+    for (; s + 2 < e; s++) {
+        if (*s == '\\') {
+            s++;
+        } else if (s[0] == '(' && s[1] == '?') {
+            int as = 0;
+            for (s += 2; s < e && (isALPHA(*s) || *s == '^'); s++)
+                if (*s == 'a')
+                    as++;
+            if (as >= 2)
+                return TRUE;
+            s--;
+        }
+    }
+    return FALSE;
+}
+
+/* The compiled code for a UTF-8 subject or not, compiled now if needed.
+   NULL if it can not be compiled. */
+static pcre2_code *
+PCRE2_code_for(pTHX_ REGEXP * const rx, struct re_engine_pcre2_data *ridata,
+               const bool for_utf8)
+{
+    const U8 state = for_utf8 ? ridata->utf_state : ridata->bytes_state;
+    if (state == PCRE2_CODE_NONE) {
+        int errcode;
+        PCRE2_SIZE erroffset;
+        if (!PCRE2_compile_for(aTHX_ ridata, RX_PRECOMP(rx), RX_PRELEN(rx),
+                               ridata->pat_utf8, for_utf8, &errcode, &erroffset)
+            && for_utf8) {
+            PCRE2_UCHAR buf[256];
+            pcre2_get_error_message(errcode, buf, sizeof(buf));
+            Perl_croak(aTHX_ "PCRE2 compilation for a UTF-8 subject failed at offset %u: %s (%d)\n",
+                       (unsigned)erroffset, buf, errcode);
+        }
+    }
+    return for_utf8 ? ridata->ri_utf : ridata->ri_bytes;
+}
+
 REGEXP *
 #if PERL_VERSION < 12
 PCRE2_comp(pTHX_ const SV * const pattern, const U32 flags)
@@ -58,7 +166,7 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
 {
     REGEXP *rx;
     regexp *re;
-    struct re_engine_pcre2_data *ridata = calloc(1, sizeof(struct re_engine_pcre2_data));
+    struct re_engine_pcre2_data *ridata;
 
     STRLEN plen;
     char  *exp = SvPV((SV*)pattern, plen);
@@ -75,6 +183,10 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
 
     /* pcre_compile */
     U32 options = PCRE2_DUPNAMES;
+    U32 extra_options = 0;
+    bool pat_utf8;
+    bool unicode_rules = FALSE; /* also for subjects which are not UTF-8 */
+    bool ascii = FALSE;         /* /a or /aa */
 
 #if PERL_VERSION >= 14
     /* named captures */
@@ -112,7 +224,6 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
         /* options |= PCRE2_ANCHORED; */ /* no \g anchors yet */
         DEBUG_r(PerlIO_printf(Perl_debug_log,
             "anchored \"\\g\" at 0 fallback to core\n"));
-        free(ridata);
         return Perl_re_compile(aTHX_ pattern, flags);
     }
 
@@ -138,7 +249,6 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
         sv_catpvn(wrapped, "x", 1);
 # else
         Perl_ck_warner(aTHX_ packWARN(WARN_REGEXP), "/xx ignored by pcre2");
-        free(ridata);
         return Perl_re_compile(aTHX_ pattern, flags);
 # endif        
     }
@@ -158,16 +268,23 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
     if (flags & RXf_PMf_CHARSET) {
         regex_charset cs = get_regex_charset(flags);
         switch (cs) {
-        case REGEX_UNICODE_CHARSET:
-          options |= (PCRE2_UTF|PCRE2_NO_UTF_CHECK);
+        case REGEX_UNICODE_CHARSET: /* /u: Unicode rules, also without UTF-8 */
+          unicode_rules = TRUE;
           sv_catpvn(wrapped, "u", 1);
           break;
-        case REGEX_ASCII_RESTRICTED_CHARSET:
-          options |= PCRE2_NEVER_UCP; /* /a */
+        case REGEX_ASCII_RESTRICTED_CHARSET: /* /a: ASCII \d \s \w and [[:posix:]] */
+          ascii = TRUE;
           sv_catpvn(wrapped, "a", 1);
           break;
         case REGEX_ASCII_MORE_RESTRICTED_CHARSET:
-          options |= PCRE2_NEVER_UTF; /* /aa */
+          /* /aa: also no ASCII and non-ASCII characters matching caselessly */
+          ascii = TRUE;
+# ifdef PCRE2_EXTRA_CASELESS_RESTRICT
+          extra_options |= PCRE2_EXTRA_CASELESS_RESTRICT;
+# else
+          if (flags & RXf_PMf_FOLD)
+              return Perl_re_compile(aTHX_ pattern, flags);
+# endif
           sv_catpvn(wrapped, "aa", 2);
           break;
         case REGEX_DEPENDS_CHARSET:
@@ -180,35 +297,52 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
             /* XXX PCRE2 maketables if necessary */
           Perl_ck_warner(aTHX_ packWARN(WARN_REGEXP),
                "/l local charset option ignored by pcre2");
-          free(ridata);
           return Perl_re_compile(aTHX_ pattern, flags);
         }
     }
 #endif
-    /* TODO: l d c */
 
-    /* The pattern is known to be UTF-8. Perl wouldn't turn this on unless it's
-     * a valid UTF-8 sequence so tell PCRE2 not to check for that */
+    /* Perl wouldn't set this unless the pattern is valid UTF-8 */
 #ifdef RXf_UTF8
-    if (flags & RXf_UTF8)
+    pat_utf8 = cBOOL(flags & RXf_UTF8);
 #else
-    if (SvUTF8(pattern))
+    pat_utf8 = cBOOL(SvUTF8(pattern));
 #endif
-        options |= (PCRE2_UTF|PCRE2_NO_UTF_CHECK);
+    /* A UTF-8 pattern, like a UTF-8 subject, selects Unicode rules */
+    if (pat_utf8)
+        unicode_rules = TRUE;
+    if (ascii)
+        options |= PCRE2_NEVER_UCP;
+    if (PCRE2_has_inline_aa(exp, plen)) {
+        DEBUG_r(PerlIO_printf(Perl_debug_log,
+            "inline (?aa) fallback to core\n"));
+        return Perl_re_compile(aTHX_ pattern, flags);
+    }
 
-    ridata->ri = pcre2_compile(
-        (PCRE2_SPTR8)exp, plen,    /* pattern */
-        options,      /* options */
-        &errcode,     /* errors */
-        &erroffset,   /* error offset */
-#ifdef USE_MATCH_CONTEXT
-        compile_context
-#else
-        NULL
+    ridata = (struct re_engine_pcre2_data *)calloc(1, sizeof(struct re_engine_pcre2_data));
+    ridata->pat_utf8 = pat_utf8;
+    ridata->utf_options = options | PCRE2_UTF | PCRE2_NO_UTF_CHECK
+        | (ascii ? 0 : PCRE2_UCP);
+    ridata->bytes_options = options | (unicode_rules && !ascii ? PCRE2_UCP : 0);
+#if PCRE2_MAJOR == 10 && PCRE2_MINOR < 35
+    /* Before 10.35 PCRE2_UCP did not fold the case of characters above 127
+       without PCRE2_UTF, so such subjects are matched as UTF-8. */
+    if (unicode_rules && (options & PCRE2_CASELESS))
+        ridata->bytes_state = PCRE2_CODE_FAILED;
 #endif
-    );
+#if PCRE2_MAJOR > 10 || PCRE2_MINOR >= 30
+    if (extra_options) {
+        ridata->ccontext = pcre2_compile_context_create(NULL);
+        pcre2_set_compile_extra_options(ridata->ccontext, extra_options);
+    }
+#endif
 
-    if (!ridata->ri) {
+    /* Compile for the encoding of the pattern, or else for UTF-8 */
+    if (PCRE2_compile_for(aTHX_ ridata, exp, plen, pat_utf8,
+                          pat_utf8 || ridata->bytes_state == PCRE2_CODE_FAILED,
+                          &errcode, &erroffset)) {
+        ridata->ri = ridata->ri_utf ? ridata->ri_utf : ridata->ri_bytes;
+    } else {
         PCRE2_UCHAR buf[256];
         /* ignore matching errors. prefer the core error */
         if (errcode < 100) { /* Compile errors */
@@ -217,14 +351,10 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
                  "PCRE2 compilation failed at offset %u: %s (%d)\n",
                  (unsigned)erroffset, buf, errcode);
         }
-        free(ridata);
+        PCRE2_free_data(ridata);
         return Perl_re_compile(aTHX_ pattern, flags);
-    } else {
-        ridata->match_data = pcre2_match_data_create_from_pattern(ridata->ri, NULL);
     }
-    /* pcre2_config_8(PCRE2_CONFIG_JIT, &have_jit);
-    if (have_jit) */
-    pcre2_jit_compile(ridata->ri, PCRE2_JIT_COMPLETE); /* no partial matches */
+    ridata->match_data = pcre2_match_data_create_from_pattern(ridata->ri, NULL);
 
 #if PERL_VERSION >= 12
     rx = (REGEXP*) newSV_type(SVt_REGEXP);
@@ -237,6 +367,10 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
     re->intflags = options;
     re->extflags = extflags;
     re->engine   = &pcre2_engine;
+#if PERL_VERSION >= 14
+    if (pat_utf8)
+        SvUTF8_on((SV*)rx);
+#endif
 
     if (SvCUR(wrapped_unset)) {
         sv_catpvn(wrapped, "-", 1);
@@ -450,6 +584,28 @@ PCRE2_set_subject(pTHX_ REGEXP * const rx, SV * const sv, char * const strbeg,
     re->sublen = len;
 }
 
+/* Number of bytes from s to e which are not ASCII */
+static STRLEN
+PCRE2_count_high(const U8 *s, const U8 * const e)
+{
+    STRLEN n = 0;
+    for (; s < e; s++)
+        if (!UTF8_IS_INVARIANT(*s))
+            n++;
+    return n;
+}
+
+/* The offset in the string the UTF-8 buf was upgraded from */
+static PCRE2_SIZE
+PCRE2_downgraded_offset(const U8 * const buf, const PCRE2_SIZE off)
+{
+    PCRE2_SIZE i, n = off;
+    for (i = 0; i < off; i++)
+        if (UTF8_IS_CONTINUATION(buf[i]))
+            n--;
+    return n;
+}
+
 I32
 #if PERL_VERSION < 20
 PCRE2_exec(pTHX_ REGEXP * const rx, char *stringarg, char *strend,
@@ -461,78 +617,52 @@ PCRE2_exec(pTHX_ REGEXP * const rx, char *stringarg, char *strend,
           void *data, U32 flags)
 #endif
 {
-    I32 rc;
-    I32 i;
-    int have_jit;
-    U32 options;
-    PCRE2_SIZE *ovector;
     regexp * re = RegSV(rx);
     struct re_engine_pcre2_data *ridata = re->pprivate;
-    pcre2_code *ri = ridata->ri;
+    const bool subj_utf8 = sv ? cBOOL(DO_UTF8(sv)) : FALSE;
+    pcre2_code *ri = PCRE2_code_for(aTHX_ rx, ridata, subj_utf8);
+    const char *subject = strbeg;
+    PCRE2_SIZE length = strend - strbeg;
+    PCRE2_SIZE offset = stringarg - strbeg;
+    U8 *upgraded = NULL; /* a copy of the subject as UTF-8 */
+    U32 options = subj_utf8 ? PCRE2_NO_UTF_CHECK : 0;
+    PCRE2_SIZE *ovector;
+    I32 rc;
+    I32 i;
+    PERL_UNUSED_ARG(data);
 
-    /* TODO utf8 problem: if the subject turns out to be utf8 here, but the
-       pattern was not compiled as utf8 aware, we'd need to recompile
-       it here. See GH #15 */
+    if (!ri) {
+        /* The subject is not UTF-8, but the pattern must be matched as
+           UTF-8. A subject which is ASCII already is. */
+        const STRLEN before = PCRE2_count_high((U8*)strbeg, (U8*)stringarg);
+        ri = PCRE2_code_for(aTHX_ rx, ridata, TRUE);
+        options = PCRE2_NO_UTF_CHECK;
+        if (before || PCRE2_count_high((U8*)stringarg, (U8*)strend)) {
+            STRLEN ulen = length;
+            upgraded = bytes_to_utf8((U8*)strbeg, &ulen);
+            subject = (const char*)upgraded;
+            length = ulen;
+            offset += before;
+        }
+    }
 
     /* minend is how far after stringarg the match must end. Perl uses this
        after an empty match, to not get the same one again. */
-    options = re->intflags;
     if (minend > 0)
         options |= PCRE2_NOTEMPTY_ATSTART;
 
-    pcre2_config_8(PCRE2_CONFIG_JIT, &have_jit);
-    if (have_jit) {
-#ifdef USE_MATCH_CONTEXT
-        match_context = pcre2_match_context_create(NULL);
-        /* default MATCH_LIMIT: 10000000 - uint32_t,
-           but even 5120000000 is not big enough for the core test suite */
-        /*pcre2_set_match_limit(match_context, 5120000000);*/
-        /*pcre2_jit_stack_assign(match_context, NULL, get_jit_stack());*/
-#endif
-        /* Masks for identifying the public options that are permitted at match time. */
-#define PUBLIC_JIT_MATCH_OPTIONS \
-   (PCRE2_NO_UTF_CHECK|PCRE2_NOTBOL|PCRE2_NOTEOL|PCRE2_NOTEMPTY|\
-    PCRE2_NOTEMPTY_ATSTART|PCRE2_PARTIAL_SOFT|PCRE2_PARTIAL_HARD)
-
-        assert(ridata->match_data);
-        rc = (I32)pcre2_jit_match(
-            ri,
-            (PCRE2_SPTR8)strbeg,
-            strend - strbeg,      /* length */
-            stringarg - strbeg,   /* offset */
-            options & PUBLIC_JIT_MATCH_OPTIONS,
-            ridata->match_data,           /* block for storing the result */
-            match_context
-        );
-    } else {
-
-        DEBUG_r(PerlIO_printf(Perl_debug_log,
-            "PCRE2 skip jit match \"%.*s\" =~ /%s/\n",
-            (int)re->sublen, strbeg, RX_WRAPPED(rx)));
-        assert(ridata->match_data);
-
-#define PUBLIC_MATCH_OPTIONS                                            \
-  (PCRE2_ANCHORED|PCRE2_ENDANCHORED|PCRE2_NOTBOL|PCRE2_NOTEOL|PCRE2_NOTEMPTY| \
-   PCRE2_NOTEMPTY_ATSTART|PCRE2_NO_UTF_CHECK|PCRE2_PARTIAL_HARD| \
-   PCRE2_PARTIAL_SOFT|PCRE2_NO_JIT)
-
-        rc = (I32)pcre2_match(
-            ri,
-            (PCRE2_SPTR8)strbeg,
-            strend - strbeg,      /* length */
-            stringarg - strbeg,   /* offset */
-            options & PUBLIC_MATCH_OPTIONS,
-            ridata->match_data,           /* block for storing the result */
-            match_context
-        );
-    }
+    assert(ridata->match_data);
+    if (ri == ridata->ri_utf ? ridata->utf_jit : ridata->bytes_jit)
+        rc = (I32)pcre2_jit_match(ri, (PCRE2_SPTR8)subject, length, offset,
+                                  options, ridata->match_data, match_context);
+    else
+        rc = (I32)pcre2_match(ri, (PCRE2_SPTR8)subject, length, offset,
+                              options, ridata->match_data, match_context);
 
     /* Matching failed */
     if (rc < 0) {
-#ifdef USE_MATCH_CONTEXT
-        if (have_jit && match_context)
-            pcre2_match_context_free(match_context);
-#endif
+        if (upgraded)
+            Safefree(upgraded);
         if (rc != PCRE2_ERROR_NOMATCH) {
             PCRE2_UCHAR buf[256];
             pcre2_get_error_message(rc, buf, sizeof(buf));
@@ -541,37 +671,41 @@ PCRE2_exec(pTHX_ REGEXP * const rx, char *stringarg, char *strend,
         return 0;
     }
 
+    /* The captures are UTF-8 if the subject is */
+    RX_MATCH_UTF8_set(rx, subj_utf8);
+
     /* In a later iteration of //g perl may still be using the first copy */
     if (!(flags & REXEC_NOT_FIRST))
         PCRE2_set_subject(aTHX_ rx, sv, strbeg, strend - strbeg, flags);
 
-    rc = pcre2_get_ovector_count(ridata->match_data);
     ovector = pcre2_get_ovector_pointer(ridata->match_data);
     DEBUG_r(PerlIO_printf(Perl_debug_log,
         "PCRE2 match \"%.*s\" =~ /%s/: found %d matches\n",
-        (int)(strend - strbeg), strbeg, RX_WRAPPED(rx), rc-1));
+        (int)length, subject, RX_WRAPPED(rx), rc-1));
+    /* rc is one more than the highest group that matched */
     re->lastparen = rc - 1;
-    re->lastcloseparen = rc -1;
-    for (i = 0; i < rc; i++) {
-        re->offs[i].start = ovector[i * 2];
-        re->offs[i].end   = ovector[i * 2 + 1];
-
+    re->lastcloseparen = rc - 1;
+    for (i = 0; i <= (I32)re->nparens; i++) {
+        PCRE2_SIZE start = ovector[i * 2];
+        PCRE2_SIZE end   = ovector[i * 2 + 1];
+        if (i >= rc || start == PCRE2_UNSET) {
+            re->offs[i].start = -1;
+            re->offs[i].end   = -1;
+            continue;
+        }
         DEBUG_r(PerlIO_printf(Perl_debug_log,
             "match[%d]: \"%.*s\" [%d,%d]\n",
-            i, (int)(re->offs[i].end - re->offs[i].start), &strbeg[re->offs[i].start],
-            (int)re->offs[i].start, (int)re->offs[i].end));
+            i, (int)(end - start), &subject[start], (int)start, (int)end));
+        if (upgraded) {
+            start = PCRE2_downgraded_offset(upgraded, start);
+            end   = PCRE2_downgraded_offset(upgraded, end);
+        }
+        re->offs[i].start = start;
+        re->offs[i].end   = end;
     }
 
-    for (i = rc; i <= re->nparens; i++) {
-        re->offs[i].start = -1;
-        re->offs[i].end   = -1;
-    }
-
-    /* XXX: nparens needs to be set to CAPTURECOUNT */
-#ifdef USE_MATCH_CONTEXT
-    if (have_jit && match_context)
-        pcre2_match_context_free(match_context);
-#endif
+    if (upgraded)
+        Safefree(upgraded);
     return 1;
 }
 
@@ -607,11 +741,7 @@ void
 PCRE2_free(pTHX_ REGEXP * const rx)
 {
     regexp *re = RegSV(rx);
-    struct re_engine_pcre2_data *ridata = re->pprivate;
-    pcre2_code *ri = ridata->ri;
-    pcre2_code_free(ri);
-    pcre2_match_data_free(ridata->match_data);
-    free(ridata);
+    PCRE2_free_data((struct re_engine_pcre2_data *)re->pprivate);
 }
 
 void *
@@ -622,9 +752,21 @@ PCRE2_dupe(pTHX_ REGEXP * const rx, CLONE_PARAMS *param)
     struct re_engine_pcre2_data *ridata = calloc(1, sizeof(struct re_engine_pcre2_data));
     PERL_UNUSED_ARG(param);
 
+    *ridata = *old;
     /* The copy has no JIT code, and each thread needs its own match data */
-    ridata->ri = pcre2_code_copy(old->ri);
-    pcre2_jit_compile(ridata->ri, PCRE2_JIT_COMPLETE);
+    if (old->ri_bytes) {
+        ridata->ri_bytes = pcre2_code_copy(old->ri_bytes);
+        if (old->bytes_jit)
+            pcre2_jit_compile(ridata->ri_bytes, PCRE2_JIT_COMPLETE);
+    }
+    if (old->ri_utf) {
+        ridata->ri_utf = pcre2_code_copy(old->ri_utf);
+        if (old->utf_jit)
+            pcre2_jit_compile(ridata->ri_utf, PCRE2_JIT_COMPLETE);
+    }
+    ridata->ri = old->ri == old->ri_utf ? ridata->ri_utf : ridata->ri_bytes;
+    if (old->ccontext)
+        ridata->ccontext = pcre2_compile_context_copy(old->ccontext);
     ridata->match_data = pcre2_match_data_create_from_pattern(ridata->ri, NULL);
     return ridata;
 }

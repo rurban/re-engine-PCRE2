@@ -411,8 +411,13 @@ With PCRE2:
 
 About 90% of all core tests and cpan modules do work with re::engine::PCRE2
 already, but there are still some unresolved problems.
-Esp. when the pattern is not detectable or marked as UTF-8 but the subject is,
-the match will be performed without UTF-8.
+
+A pattern is compiled for UTF-8 subjects and for subjects which are not
+UTF-8, each when it is first needed. So both are matched by the same
+rules as with the core engine, with Unicode rules for UTF-8 subjects, UTF-8
+patterns and C</u>, and ASCII rules for C</a> and C</aa>. With libpcre2
+before 10.43, C</aa> with C</i> falls back to the core engine. Multi-character
+case folds like C<"ss" =~ /\xDF/i> are not supported by PCRE2.
 
 Try the new faster matcher with C<export PERL5OPT=-Mre::engine::PCRE2>.
 

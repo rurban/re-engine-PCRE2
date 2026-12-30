@@ -59,7 +59,24 @@ const regexp_engine pcre2_engine = {
 #endif
 };
 
+/* states of ri_bytes and ri_utf */
+#define PCRE2_CODE_NONE   0 /* not compiled yet */
+#define PCRE2_CODE_OK     1
+#define PCRE2_CODE_FAILED 2 /* can not be compiled */
+
+/* The pattern is compiled for subjects which are UTF-8 and for those which
+ * are not. Each is compiled when it is first needed. */
 struct re_engine_pcre2_data {
-    pcre2_code *ri;
+    pcre2_code *ri;          /* the one compiled with the regexp: ri_bytes or ri_utf */
+    pcre2_code *ri_bytes;    /* for subjects which are not UTF-8 */
+    pcre2_code *ri_utf;      /* for UTF-8 subjects */
     pcre2_match_data *match_data;
+    pcre2_compile_context *ccontext; /* NULL for the defaults */
+    U32 bytes_options;       /* compile options of ri_bytes */
+    U32 utf_options;         /* compile options of ri_utf */
+    U8 bytes_state;
+    U8 utf_state;
+    bool bytes_jit;
+    bool utf_jit;
+    bool pat_utf8;           /* the pattern is UTF-8 */
 };

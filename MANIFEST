@@ -25,6 +25,7 @@ t/split.t
 t/subexp.t
 t/threads.t
 t/unimport.t
+t/utf8.t
 t/variable_expansion.t
 t/z_kwalitee.t
 t/z_manifest.t

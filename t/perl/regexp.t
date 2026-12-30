@@ -386,6 +386,8 @@ if ($INC{'re/engine/PCRE2.pm'}) {
         push @pcre_fail, (1443, 1444, 1960, 1961); # 10.32-RC1 changed semantics, GH #31
         # 1443: "a\x{e1}" =~ /\N{U+41}\x{c1}/i
     }
+    # caseless [[:lower:]] and [[:upper:]] match uncased letters, fixed in 10.42 or before
+    push @pcre_fail, (1692, 1693) if $libver < 10.42;
 }
 if (!$num) {
     @pcre_fail{@pcre_fail} = ();
