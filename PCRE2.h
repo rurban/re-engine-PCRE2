@@ -82,6 +82,10 @@ struct re_engine_pcre2_data {
     bool pat_utf8;           /* the pattern is UTF-8 */
     bool nojit;              /* use re::engine::PCRE2 jit => 0 */
     bool dfa;                /* use re::engine::PCRE2 dfa => 1 */
+    bool verbarg;            /* has (*MARK:NAME) or such: set $REGMARK and $REGERROR */
+    bool strict;             /* use re::engine::PCRE2 strict => 1 */
+    REGEXP *core;            /* compiled by the core engine, for patterns which
+                                exceed the limits of PCRE2 */
     U8 limits_set;           /* bits PCRE2_LIMIT_* of the limits set in mcontext */
     UV limits[4];            /* their values */
 };

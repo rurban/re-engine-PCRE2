@@ -78,8 +78,9 @@ is(do { "abcd" =~ /a\w*?/; $& }, 'a', 'no dfa outside of the scope');
 }
 SKIP: {
     skip 'heaplimit needs 10.30', 1 unless defined re::engine::PCRE2::config('HEAPLIMIT');
-    use re::engine::PCRE2 heaplimit => 1000;
-    is(qr/a/->heaplimit, 1000, 'heaplimit option');
+    # compiled at run time, it dies before 10.30
+    is(eval q{ use re::engine::PCRE2 heaplimit => 1000; qr/a/->heaplimit }, 1000,
+       'heaplimit option');
 }
 {
     use re::engine::PCRE2 offsetlimit => 2;

@@ -185,8 +185,10 @@ PCRE2_set_limit(struct re_engine_pcre2_data * const ridata, const int limit,
 }
 
 static void
-PCRE2_free_data(struct re_engine_pcre2_data *ridata)
+PCRE2_free_data(pTHX_ struct re_engine_pcre2_data *ridata)
 {
+    if (ridata->core)
+        ReREFCNT_dec(ridata->core);
     pcre2_code_free(ridata->ri_bytes);
     pcre2_code_free(ridata->ri_utf);
     pcre2_match_data_free(ridata->match_data);
@@ -242,27 +244,49 @@ PCRE2_compile_for(pTHX_ struct re_engine_pcre2_data *ridata,
     return code;
 }
 
-/* Whether the pattern sets the /aa charset inline, like (?aa) or (?aia:...).
-   PCRE2 takes it for (?a), which still matches ASCII and non-ASCII characters
-   caselessly. A false positive only costs the fallback to the core engine. */
-static bool
-PCRE2_has_inline_aa(const char *s, const STRLEN len)
+/* What PCRE2_scan_pattern() finds */
+#define PCRE2_PAT_INLINE_AA 1 /* the /aa charset inline, like (?aa) or (?aia:...) */
+#define PCRE2_PAT_BOUNDARY  2 /* \b{wb} and such */
+#define PCRE2_PAT_UNICODE   4 /* \p{}, \P{} or \N{}, which select Unicode rules */
+#define PCRE2_PAT_VERBARG   8 /* a backtracking verb with a name, like (*MARK:NAME) */
+
+/* Scan the pattern for what PCRE2 does not handle as perl does:
+   PCRE2 takes (?aa) for (?a), which still matches ASCII and non-ASCII
+   characters caselessly, and has no \b{}. A false positive only costs the
+   fallback to the core engine, or Unicode rules for a \p in a comment. */
+static U32
+PCRE2_scan_pattern(const char *s, const STRLEN len)
 {
     const char * const e = s + len;
-    for (; s + 2 < e; s++) {
+    U32 found = 0;
+    for (; s + 1 < e; s++) {
         if (*s == '\\') {
             s++;
+            if (*s == 'p' || *s == 'P')
+                found |= PCRE2_PAT_UNICODE;
+            else if (s + 1 < e && s[1] == '{') {
+                if (*s == 'N')
+                    found |= PCRE2_PAT_UNICODE;
+                else if (*s == 'b' || *s == 'B')
+                    found |= PCRE2_PAT_BOUNDARY;
+            }
         } else if (s[0] == '(' && s[1] == '?') {
             int as = 0;
             for (s += 2; s < e && (isALPHA(*s) || *s == '^'); s++)
                 if (*s == 'a')
                     as++;
             if (as >= 2)
-                return TRUE;
+                found |= PCRE2_PAT_INLINE_AA;
+            s--;
+        } else if (s[0] == '(' && s[1] == '*') {
+            for (s += 2; s < e && isALPHA(*s); s++)
+                ;
+            if (s < e && *s == ':')
+                found |= PCRE2_PAT_VERBARG;
             s--;
         }
     }
-    return FALSE;
+    return found;
 }
 
 /* The compiled code for a UTF-8 subject or not, compiled now if needed.
@@ -317,6 +341,7 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
     bool pat_utf8;
     bool unicode_rules = FALSE; /* also for subjects which are not UTF-8 */
     bool ascii = FALSE;         /* /a or /aa */
+    U32 found;                  /* PCRE2_PAT_* */
     struct PCRE2_opts opts;
 
 #if PERL_VERSION >= 14
@@ -360,14 +385,14 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
         return PCRE2_fallback(aTHX_ pattern, flags, &opts, "anchored pattern");
     }
 
-    /* Perl modifiers to PCRE2 flags, /s is implicit and /p isn't used
-     * but they pose no problem so ignore them */
+    /* Perl modifiers to PCRE2 flags, /p isn't used but poses no problem */
     /* qr// stringification, TODO: (?flags:pattern) */
     if (flags & RXf_PMf_FOLD) {
         options |= PCRE2_CASELESS;  /* /i */
         sv_catpvn(wrapped, "i", 1);
     }
     if (flags & RXf_PMf_SINGLELINE) {
+        options |= PCRE2_DOTALL;    /* /s */
         sv_catpvn(wrapped, "s", 1);
     }
     if (flags & RXf_PMf_EXTENDED) {
@@ -442,16 +467,25 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
 #else
     pat_utf8 = cBOOL(SvUTF8(pattern));
 #endif
+    found = PCRE2_scan_pattern(exp, plen);
     /* A UTF-8 pattern, like a UTF-8 subject, selects Unicode rules */
-    if (pat_utf8)
+    if (pat_utf8 || (found & PCRE2_PAT_UNICODE))
         unicode_rules = TRUE;
     if (ascii)
         options |= PCRE2_NEVER_UCP;
-    if (PCRE2_has_inline_aa(exp, plen)) {
+    if (found & PCRE2_PAT_INLINE_AA) {
         DEBUG_r(PerlIO_printf(Perl_debug_log,
             "inline (?aa) fallback to core\n"));
         return PCRE2_fallback(aTHX_ pattern, flags, &opts, "inline (?aa)");
     }
+#if PERL_VERSION >= 22
+    /* Older perls have no \b{} either, and die on it */
+    if (found & PCRE2_PAT_BOUNDARY) {
+        DEBUG_r(PerlIO_printf(Perl_debug_log,
+            "\\b{} fallback to core\n"));
+        return PCRE2_fallback(aTHX_ pattern, flags, &opts, "\\b{} or \\B{}");
+    }
+#endif
 #ifdef PCRE2_USE_OFFSET_LIMIT
     if (opts.set[PCRE2_OPT_OFFSETLIMIT])
         options |= PCRE2_USE_OFFSET_LIMIT;
@@ -461,6 +495,8 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
     ridata->pat_utf8 = pat_utf8;
     ridata->nojit = opts.set[PCRE2_OPT_JIT] && !opts.value[PCRE2_OPT_JIT];
     ridata->dfa = opts.set[PCRE2_OPT_DFA] && opts.value[PCRE2_OPT_DFA];
+    ridata->verbarg = cBOOL(found & PCRE2_PAT_VERBARG);
+    ridata->strict = PCRE2_strict(&opts);
     ridata->utf_options = options | PCRE2_UTF | PCRE2_NO_UTF_CHECK
         | (ascii ? 0 : PCRE2_UCP);
     ridata->bytes_options = options | (unicode_rules && !ascii ? PCRE2_UCP : 0);
@@ -490,7 +526,7 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
             rc |= pcre2_set_max_pattern_length(ridata->ccontext,
                           (PCRE2_SIZE)opts.value[PCRE2_OPT_MAX_PATTERN_LENGTH]);
         if (rc) {
-            PCRE2_free_data(ridata);
+            PCRE2_free_data(aTHX_ ridata);
             Perl_croak(aTHX_ "re::engine::PCRE2: invalid bsr or newline option");
         }
     }
@@ -505,17 +541,24 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
         for (i = 0; i < sizeof(limits) / sizeof(limits[0]); i++) {
             if (opts.set[limits[i].opt]
                 && PCRE2_set_limit(ridata, limits[i].limit, opts.value[limits[i].opt])) {
-                PCRE2_free_data(ridata);
+                PCRE2_free_data(aTHX_ ridata);
                 Perl_croak(aTHX_ "re::engine::PCRE2: option %s is not supported by this libpcre2-8",
                            PCRE2_opt_keys[limits[i].opt] + sizeof("re::engine::PCRE2/") - 1);
             }
         }
     }
 
-    /* Compile for the encoding of the pattern, or else for UTF-8 */
-    if (PCRE2_compile_for(aTHX_ ridata, exp, plen, pat_utf8,
-                          pat_utf8 || ridata->bytes_state == PCRE2_CODE_FAILED,
-                          &errcode, &erroffset)) {
+    /* Compile for the encoding of the pattern, or else for UTF-8. A pattern
+       which is not UTF-8 may still need it, like for \x{100}, with which perl
+       also selects Unicode rules. Then subjects which are not UTF-8 are
+       matched as UTF-8 too. */
+    if (!PCRE2_compile_for(aTHX_ ridata, exp, plen, pat_utf8,
+                           pat_utf8 || ridata->bytes_state == PCRE2_CODE_FAILED,
+                           &errcode, &erroffset)
+        && ridata->utf_state == PCRE2_CODE_NONE)
+        (void)PCRE2_compile_for(aTHX_ ridata, exp, plen, FALSE, TRUE,
+                                &errcode, &erroffset);
+    if (ridata->ri_bytes || ridata->ri_utf) {
         ridata->ri = ridata->ri_utf ? ridata->ri_utf : ridata->ri_bytes;
     } else {
         PCRE2_UCHAR buf[256];
@@ -523,7 +566,7 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
         pcre2_get_error_message(errcode, buf, sizeof(buf));
         my_snprintf(why, sizeof(why), "PCRE2 compilation failed at offset %u: %s (%d)",
                     (unsigned)erroffset, (char*)buf, errcode);
-        PCRE2_free_data(ridata);
+        PCRE2_free_data(aTHX_ ridata);
         /* prefer the error of the core engine */
         return PCRE2_fallback(aTHX_ pattern, flags, &opts, why);
     }
@@ -796,6 +839,66 @@ PCRE2_downgraded_offset(const U8 * const buf, const PCRE2_SIZE off)
     return n;
 }
 
+/* Whether a pcre2 match error is from one of its resource limits */
+static bool
+PCRE2_is_limit(const int rc)
+{
+    switch (rc) {
+    case PCRE2_ERROR_MATCHLIMIT:
+    case PCRE2_ERROR_RECURSIONLIMIT:
+    case PCRE2_ERROR_JIT_STACKLIMIT:
+#ifdef PCRE2_ERROR_HEAPLIMIT
+    case PCRE2_ERROR_HEAPLIMIT:
+#endif
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* Match with the core engine. For patterns which exceed the limits of PCRE2,
+   like .X(.+)+X, which the core engine handles with its super-linear cache. */
+static I32
+PCRE2_exec_core(pTHX_ REGEXP * const rx, char *stringarg, char *strend,
+                char *strbeg, SSize_t minend, SV * sv, void *data, U32 flags)
+{
+    regexp * const re = RegSV(rx);
+    struct re_engine_pcre2_data * const ridata = re->pprivate;
+    regexp *core_re;
+    I32 i;
+
+    if (!ridata->core) {
+        SV * const pat = newSVpvn_flags(RX_PRECOMP(rx), RX_PRELEN(rx),
+                                        SVs_TEMP | (ridata->pat_utf8 ? SVf_UTF8 : 0));
+        ridata->core = Perl_re_compile(aTHX_ pat, (re->extflags & RXf_PMf_COMPILETIME)
+#ifdef RXf_UTF8
+                                       | (ridata->pat_utf8 ? RXf_UTF8 : 0)
+#endif
+                                       );
+    }
+    DEBUG_r(PerlIO_printf(Perl_debug_log,
+        "PCRE2 match limit: match /%s/ with the core engine\n", RX_WRAPPED(rx)));
+    if (!CALLREGEXEC(ridata->core, stringarg, strend, strbeg, minend, sv,
+                     data, flags))
+        return 0;
+
+    core_re = RegSV(ridata->core);
+    RX_MATCH_UTF8_set(rx, sv ? cBOOL(DO_UTF8(sv)) : FALSE);
+    if (!(flags & REXEC_NOT_FIRST))
+        PCRE2_set_subject(aTHX_ rx, sv, strbeg, strend - strbeg, flags);
+    for (i = 0; i <= (I32)re->nparens; i++) {
+        if (i <= (I32)core_re->nparens) {
+            re->offs[i].start = core_re->offs[i].start;
+            re->offs[i].end   = core_re->offs[i].end;
+        } else {
+            re->offs[i].start = -1;
+            re->offs[i].end   = -1;
+        }
+    }
+    re->lastparen = core_re->lastparen;
+    re->lastcloseparen = core_re->lastcloseparen;
+    return 1;
+}
+
 I32
 #if PERL_VERSION < 20
 PCRE2_exec(pTHX_ REGEXP * const rx, char *stringarg, char *strend,
@@ -861,6 +964,33 @@ PCRE2_exec(pTHX_ REGEXP * const rx, char *stringarg, char *strend,
         else
             rc = (I32)pcre2_match(ri, (PCRE2_SPTR8)subject, length, offset,
                                   options, ridata->match_data, ridata->mcontext);
+        /* the interpreter has no JIT stack */
+        if (rc == PCRE2_ERROR_JIT_STACKLIMIT)
+            rc = (I32)pcre2_match(ri, (PCRE2_SPTR8)subject, length, offset,
+                                  options | PCRE2_NO_JIT, ridata->match_data,
+                                  ridata->mcontext);
+    }
+    /* Unless the limits were set on purpose */
+    if (PCRE2_is_limit(rc) && !ridata->limits_set && !ridata->strict) {
+        if (upgraded)
+            Safefree(upgraded);
+        return PCRE2_exec_core(aTHX_ rx, stringarg, strend, strbeg, minend,
+                               sv, data, flags);
+    }
+
+    /* As perl for (*MARK:NAME) and such: on success $REGMARK is the last
+       name, and $REGERROR false, on failure $REGERROR the last name. */
+    if (ridata->verbarg && (rc >= 0 || rc == PCRE2_ERROR_NOMATCH)) {
+        PCRE2_SPTR8 mark = pcre2_get_mark(ridata->match_data);
+        SV * const yes = get_sv(rc >= 0 ? "REGMARK" : "REGERROR", GV_ADD);
+        sv_setsv(get_sv(rc >= 0 ? "REGERROR" : "REGMARK", GV_ADD), &PL_sv_no);
+        if (mark) {
+            sv_setpv(yes, (const char *)mark);
+            if (ri == ridata->ri_utf)
+                SvUTF8_on(yes);
+        }
+        else
+            sv_setsv(yes, &PL_sv_yes);
     }
 
     /* Matching failed */
@@ -945,7 +1075,7 @@ void
 PCRE2_free(pTHX_ REGEXP * const rx)
 {
     regexp *re = RegSV(rx);
-    PCRE2_free_data((struct re_engine_pcre2_data *)re->pprivate);
+    PCRE2_free_data(aTHX_ (struct re_engine_pcre2_data *)re->pprivate);
 }
 
 void *
@@ -973,6 +1103,7 @@ PCRE2_dupe(pTHX_ REGEXP * const rx, CLONE_PARAMS *param)
         ridata->ccontext = pcre2_compile_context_copy(old->ccontext);
     if (old->mcontext)
         ridata->mcontext = pcre2_match_context_copy(old->mcontext);
+    ridata->core = NULL; /* compiled again when needed */
     ridata->match_data = pcre2_match_data_create_from_pattern(ridata->ri, NULL);
     return ridata;
 }
