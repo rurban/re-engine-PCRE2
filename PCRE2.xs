@@ -6,6 +6,9 @@
 
 #define PCRE2_CODE_UNIT_WIDTH 8
 #include <pcre2.h>
+#if PCRE2_MAJOR == 10 && PCRE2_MINOR < 22
+# error "re::engine::PCRE2 needs libpcre2-8 10.22 or later (for pcre2_code_copy)"
+#endif
 /* older versions: */
 #ifndef PCRE2_ENDANCHORED
 # define PCRE2_ENDANCHORED 0
