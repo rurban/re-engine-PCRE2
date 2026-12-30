@@ -1,6 +1,6 @@
 Revision history for re::engine::PCRE2
 
-0.18 unreleased
+0.18 Wed Dec 30 12:58:20 PM CET 2026 rurban
     - fix //g and s///g starting at the wrong offset (demerphq PR #42, GH #41)
     - advance past empty matches in //g, s///g and split (demerphq PR #42)
     - return captures in list context on perl 5.38 and later (demerphq PR #42)

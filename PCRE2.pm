@@ -1,5 +1,5 @@
 package re::engine::PCRE2;
-our $VERSION = '0.17';
+our $VERSION = '0.18';
 our $XS_VERSION = $VERSION;
 $VERSION = eval $VERSION;
 
