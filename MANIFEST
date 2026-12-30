@@ -14,6 +14,7 @@ t/config.t
 t/gh29-segv.t
 t/import.t
 t/match.t
+t/options.t
 t/perl/pat.t
 t/perl/re_tests
 t/perl/regexp.t

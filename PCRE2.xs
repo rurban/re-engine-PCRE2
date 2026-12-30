@@ -46,19 +46,143 @@ static char retbuf[64];
 #define RegSV(p) (p)
 #endif
 
-static pcre2_match_context_8 *match_context = NULL;
-#ifdef USE_MATCH_CONTEXT
-static pcre2_jit_stack *jit_stack = NULL;
-static pcre2_compile_context_8 *compile_context = NULL;
-
-/* default is 32k already */
-static pcre2_jit_stack *get_jit_stack(void)
-{
-    if (!jit_stack)
-        jit_stack = pcre2_jit_stack_create(32*1024, 1024*1024, NULL);
-    return jit_stack;
-}
+#ifndef SVfARG
+# define SVfARG(p) ((void*)(p))
 #endif
+#ifndef IN_PERL_COMPILETIME
+# define IN_PERL_COMPILETIME (PL_curcop == &PL_compiling)
+#endif
+
+/* ints for pcre2_dfa_match(), PCRE2_ERROR_DFA_WSSIZE falls back to pcre2_match() */
+#define PCRE2_DFA_WORKSPACE 1000
+
+/* The options of use re::engine::PCRE2, in %^H. See import in PCRE2.pm */
+enum {
+    PCRE2_OPT_BSR, PCRE2_OPT_MAX_PATTERN_LENGTH, PCRE2_OPT_NEWLINE,
+    PCRE2_OPT_PARENSLIMIT, PCRE2_OPT_MATCHLIMIT, PCRE2_OPT_DEPTHLIMIT,
+    PCRE2_OPT_HEAPLIMIT, PCRE2_OPT_OFFSETLIMIT, PCRE2_OPT_JIT, PCRE2_OPT_DFA,
+    PCRE2_OPT_STRICT,
+    PCRE2_OPTS
+};
+static const char * const PCRE2_opt_keys[PCRE2_OPTS] = {
+    "re::engine::PCRE2/bsr", "re::engine::PCRE2/max_pattern_length",
+    "re::engine::PCRE2/newline", "re::engine::PCRE2/parenslimit",
+    "re::engine::PCRE2/matchlimit", "re::engine::PCRE2/depthlimit",
+    "re::engine::PCRE2/heaplimit", "re::engine::PCRE2/offsetlimit",
+    "re::engine::PCRE2/jit", "re::engine::PCRE2/dfa",
+    "re::engine::PCRE2/strict"
+};
+struct PCRE2_opts {
+    bool set[PCRE2_OPTS];
+    UV value[PCRE2_OPTS];
+};
+
+/* A key of %^H where the pattern is compiled */
+static SV *
+PCRE2_hint(pTHX_ const char * const key)
+{
+    const STRLEN len = strlen(key);
+    SV *sv;
+    if (IN_PERL_COMPILETIME) {
+        HV * const hints = GvHV(PL_hintgv);
+        SV ** const svp = hints ? hv_fetch(hints, key, len, 0) : NULL;
+        sv = svp ? *svp : NULL;
+    } else {
+#ifdef cop_hints_fetch_pvn
+        sv = cop_hints_fetch_pvn(PL_curcop, key, len, 0, 0);
+#else
+        sv = Perl_refcounted_he_fetch(aTHX_ PL_curcop->cop_hints_hash, NULL,
+                                      key, len, 0, 0);
+#endif
+    }
+    return sv && sv != &PL_sv_placeholder && SvOK(sv) ? sv : NULL;
+}
+
+static void
+PCRE2_read_opts(pTHX_ struct PCRE2_opts * const opts)
+{
+    int i;
+    Zero(opts, 1, struct PCRE2_opts);
+    if (!PCRE2_hint(aTHX_ "re::engine::PCRE2/opts"))
+        return;
+    for (i = 0; i < PCRE2_OPTS; i++) {
+        SV * const sv = PCRE2_hint(aTHX_ PCRE2_opt_keys[i]);
+        if (sv) {
+            /* the digits checked by import. Not SvUV(), 5.14 returns 0 for
+               the readonly copies of runtime hints */
+            const char *s = SvPV_nolen(sv);
+            UV value = 0;
+            for (; isDIGIT(*s); s++)
+                value = value * 10 + (*s - '0');
+            opts->set[i] = TRUE;
+            opts->value[i] = value;
+            DEBUG_r(PerlIO_printf(Perl_debug_log, "PCRE2 option %s=%" UVuf "%s\n",
+                PCRE2_opt_keys[i], opts->value[i],
+                IN_PERL_COMPILETIME ? "" : " at runtime"));
+        }
+    }
+}
+
+#define PCRE2_strict(opts) ((opts)->set[PCRE2_OPT_STRICT] && (opts)->value[PCRE2_OPT_STRICT])
+
+/* Compile with the core engine instead, unless -strict */
+static REGEXP *
+#if PERL_VERSION < 12
+PCRE2_fallback(pTHX_ const SV * const pattern, const U32 flags,
+#else
+PCRE2_fallback(pTHX_ SV * const pattern, const U32 flags,
+#endif
+               const struct PCRE2_opts * const opts, const char * const why)
+{
+    if (PCRE2_strict(opts))
+        Perl_croak(aTHX_ "re::engine::PCRE2 strict: %s in /%" SVf "/",
+                   why, SVfARG((SV*)pattern));
+    return Perl_re_compile(aTHX_ pattern, flags);
+}
+
+static pcre2_match_context *
+PCRE2_mcontext(struct re_engine_pcre2_data * const ridata)
+{
+    if (!ridata->mcontext)
+        ridata->mcontext = pcre2_match_context_create(NULL);
+    return ridata->mcontext;
+}
+
+/* Set a limit of the match context. Returns a pcre2 error */
+static int
+PCRE2_set_limit(struct re_engine_pcre2_data * const ridata, const int limit,
+                const UV value)
+{
+    pcre2_match_context * const mcontext = PCRE2_mcontext(ridata);
+    int rc = 0;
+    switch (limit) {
+    case PCRE2_LIMIT_MATCH:
+        rc = pcre2_set_match_limit(mcontext, (uint32_t)value);
+        break;
+    case PCRE2_LIMIT_DEPTH:
+#ifdef PCRE2_INFO_DEPTHLIMIT
+        rc = pcre2_set_depth_limit(mcontext, (uint32_t)value);
+#else
+        rc = pcre2_set_recursion_limit(mcontext, (uint32_t)value);
+#endif
+        break;
+    case PCRE2_LIMIT_HEAP:
+#ifdef PCRE2_INFO_HEAPLIMIT
+        rc = pcre2_set_heap_limit(mcontext, (uint32_t)value);
+#else
+        return PCRE2_ERROR_BADOPTION;
+#endif
+        break;
+    case PCRE2_LIMIT_OFFSET:
+        rc = pcre2_set_offset_limit(mcontext, (PCRE2_SIZE)value);
+        break;
+    }
+    if (rc == 0) {
+        ridata->limits_set |= 1 << limit;
+        ridata->limits[limit] = value;
+    }
+    return rc;
+}
 
 static void
 PCRE2_free_data(struct re_engine_pcre2_data *ridata)
@@ -67,6 +191,7 @@ PCRE2_free_data(struct re_engine_pcre2_data *ridata)
     pcre2_code_free(ridata->ri_utf);
     pcre2_match_data_free(ridata->match_data);
     pcre2_compile_context_free(ridata->ccontext);
+    pcre2_match_context_free(ridata->mcontext);
     free(ridata);
 }
 
@@ -106,11 +231,13 @@ PCRE2_compile_for(pTHX_ struct re_engine_pcre2_data *ridata,
         ridata->ri_utf = code;
         ridata->utf_state = code ? PCRE2_CODE_OK : PCRE2_CODE_FAILED;
         /* no partial matches */
-        ridata->utf_jit = code && pcre2_jit_compile(code, PCRE2_JIT_COMPLETE) == 0;
+        ridata->utf_jit = code && !ridata->nojit
+            && pcre2_jit_compile(code, PCRE2_JIT_COMPLETE) == 0;
     } else {
         ridata->ri_bytes = code;
         ridata->bytes_state = code ? PCRE2_CODE_OK : PCRE2_CODE_FAILED;
-        ridata->bytes_jit = code && pcre2_jit_compile(code, PCRE2_JIT_COMPLETE) == 0;
+        ridata->bytes_jit = code && !ridata->nojit
+            && pcre2_jit_compile(code, PCRE2_JIT_COMPLETE) == 0;
     }
     return code;
 }
@@ -190,11 +317,14 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
     bool pat_utf8;
     bool unicode_rules = FALSE; /* also for subjects which are not UTF-8 */
     bool ascii = FALSE;         /* /a or /aa */
+    struct PCRE2_opts opts;
 
 #if PERL_VERSION >= 14
     /* named captures */
     I32 namecount;
 #endif
+
+    PCRE2_read_opts(aTHX_ &opts);
 
     if (plen == 1 && exp[0] == ' ') {
         /* C<split " ">, bypass the PCRE2 engine alltogether and act as perl does */
@@ -227,7 +357,7 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
         /* options |= PCRE2_ANCHORED; */ /* no \g anchors yet */
         DEBUG_r(PerlIO_printf(Perl_debug_log,
             "anchored \"\\g\" at 0 fallback to core\n"));
-        return Perl_re_compile(aTHX_ pattern, flags);
+        return PCRE2_fallback(aTHX_ pattern, flags, &opts, "anchored pattern");
     }
 
     /* Perl modifiers to PCRE2 flags, /s is implicit and /p isn't used
@@ -252,7 +382,7 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
         sv_catpvn(wrapped, "x", 1);
 # else
         Perl_ck_warner(aTHX_ packWARN(WARN_REGEXP), "/xx ignored by pcre2");
-        return Perl_re_compile(aTHX_ pattern, flags);
+        return PCRE2_fallback(aTHX_ pattern, flags, &opts, "/xx needs pcre2 10.30");
 # endif        
     }
 #endif
@@ -286,7 +416,8 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
           extra_options |= PCRE2_EXTRA_CASELESS_RESTRICT;
 # else
           if (flags & RXf_PMf_FOLD)
-              return Perl_re_compile(aTHX_ pattern, flags);
+              return PCRE2_fallback(aTHX_ pattern, flags, &opts,
+                                    "/aai needs pcre2 10.43");
 # endif
           sv_catpvn(wrapped, "aa", 2);
           break;
@@ -300,7 +431,7 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
             /* XXX PCRE2 maketables if necessary */
           Perl_ck_warner(aTHX_ packWARN(WARN_REGEXP),
                "/l local charset option ignored by pcre2");
-          return Perl_re_compile(aTHX_ pattern, flags);
+          return PCRE2_fallback(aTHX_ pattern, flags, &opts, "/l");
         }
     }
 #endif
@@ -319,11 +450,17 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
     if (PCRE2_has_inline_aa(exp, plen)) {
         DEBUG_r(PerlIO_printf(Perl_debug_log,
             "inline (?aa) fallback to core\n"));
-        return Perl_re_compile(aTHX_ pattern, flags);
+        return PCRE2_fallback(aTHX_ pattern, flags, &opts, "inline (?aa)");
     }
+#ifdef PCRE2_USE_OFFSET_LIMIT
+    if (opts.set[PCRE2_OPT_OFFSETLIMIT])
+        options |= PCRE2_USE_OFFSET_LIMIT;
+#endif
 
     ridata = (struct re_engine_pcre2_data *)calloc(1, sizeof(struct re_engine_pcre2_data));
     ridata->pat_utf8 = pat_utf8;
+    ridata->nojit = opts.set[PCRE2_OPT_JIT] && !opts.value[PCRE2_OPT_JIT];
+    ridata->dfa = opts.set[PCRE2_OPT_DFA] && opts.value[PCRE2_OPT_DFA];
     ridata->utf_options = options | PCRE2_UTF | PCRE2_NO_UTF_CHECK
         | (ascii ? 0 : PCRE2_UCP);
     ridata->bytes_options = options | (unicode_rules && !ascii ? PCRE2_UCP : 0);
@@ -333,12 +470,47 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
     if (unicode_rules && (options & PCRE2_CASELESS))
         ridata->bytes_state = PCRE2_CODE_FAILED;
 #endif
-#if PCRE2_MAJOR > 10 || PCRE2_MINOR >= 30
-    if (extra_options) {
+    if (extra_options || opts.set[PCRE2_OPT_BSR] || opts.set[PCRE2_OPT_NEWLINE]
+        || opts.set[PCRE2_OPT_PARENSLIMIT] || opts.set[PCRE2_OPT_MAX_PATTERN_LENGTH]) {
+        int rc = 0;
         ridata->ccontext = pcre2_compile_context_create(NULL);
-        pcre2_set_compile_extra_options(ridata->ccontext, extra_options);
-    }
+#if PCRE2_MAJOR > 10 || PCRE2_MINOR >= 30
+        if (extra_options)
+            pcre2_set_compile_extra_options(ridata->ccontext, extra_options);
 #endif
+        if (opts.set[PCRE2_OPT_BSR])
+            rc |= pcre2_set_bsr(ridata->ccontext, (uint32_t)opts.value[PCRE2_OPT_BSR]);
+        if (opts.set[PCRE2_OPT_NEWLINE])
+            rc |= pcre2_set_newline(ridata->ccontext,
+                                    (uint32_t)opts.value[PCRE2_OPT_NEWLINE]);
+        if (opts.set[PCRE2_OPT_PARENSLIMIT])
+            rc |= pcre2_set_parens_nest_limit(ridata->ccontext,
+                                    (uint32_t)opts.value[PCRE2_OPT_PARENSLIMIT]);
+        if (opts.set[PCRE2_OPT_MAX_PATTERN_LENGTH])
+            rc |= pcre2_set_max_pattern_length(ridata->ccontext,
+                          (PCRE2_SIZE)opts.value[PCRE2_OPT_MAX_PATTERN_LENGTH]);
+        if (rc) {
+            PCRE2_free_data(ridata);
+            Perl_croak(aTHX_ "re::engine::PCRE2: invalid bsr or newline option");
+        }
+    }
+    {
+        static const struct { int opt; int limit; } limits[] = {
+            { PCRE2_OPT_MATCHLIMIT,  PCRE2_LIMIT_MATCH },
+            { PCRE2_OPT_DEPTHLIMIT,  PCRE2_LIMIT_DEPTH },
+            { PCRE2_OPT_HEAPLIMIT,   PCRE2_LIMIT_HEAP },
+            { PCRE2_OPT_OFFSETLIMIT, PCRE2_LIMIT_OFFSET }
+        };
+        unsigned int i;
+        for (i = 0; i < sizeof(limits) / sizeof(limits[0]); i++) {
+            if (opts.set[limits[i].opt]
+                && PCRE2_set_limit(ridata, limits[i].limit, opts.value[limits[i].opt])) {
+                PCRE2_free_data(ridata);
+                Perl_croak(aTHX_ "re::engine::PCRE2: option %s is not supported by this libpcre2-8",
+                           PCRE2_opt_keys[limits[i].opt] + sizeof("re::engine::PCRE2/") - 1);
+            }
+        }
+    }
 
     /* Compile for the encoding of the pattern, or else for UTF-8 */
     if (PCRE2_compile_for(aTHX_ ridata, exp, plen, pat_utf8,
@@ -347,15 +519,13 @@ PCRE2_comp(pTHX_ SV * const pattern, U32 flags)
         ridata->ri = ridata->ri_utf ? ridata->ri_utf : ridata->ri_bytes;
     } else {
         PCRE2_UCHAR buf[256];
-        /* ignore matching errors. prefer the core error */
-        if (errcode < 100) { /* Compile errors */
-            pcre2_get_error_message(errcode, buf, sizeof(buf));
-            Perl_ck_warner(aTHX_ packWARN(WARN_REGEXP),
-                 "PCRE2 compilation failed at offset %u: %s (%d)\n",
-                 (unsigned)erroffset, buf, errcode);
-        }
+        char why[320];
+        pcre2_get_error_message(errcode, buf, sizeof(buf));
+        my_snprintf(why, sizeof(why), "PCRE2 compilation failed at offset %u: %s (%d)",
+                    (unsigned)erroffset, (char*)buf, errcode);
         PCRE2_free_data(ridata);
-        return Perl_re_compile(aTHX_ pattern, flags);
+        /* prefer the error of the core engine */
+        return PCRE2_fallback(aTHX_ pattern, flags, &opts, why);
     }
     ridata->match_data = pcre2_match_data_create_from_pattern(ridata->ri, NULL);
 
@@ -463,6 +633,10 @@ PCRE2_op_comp(pTHX_ SV ** const patternp, int pat_count,
                     "PCRE2 op_comp: single const op \"%" SVf "\"\n", SVfARG(pattern)));
             }
             else { /* no, fallback to core with codeblocks */
+                struct PCRE2_opts opts;
+                PCRE2_read_opts(aTHX_ &opts);
+                if (PCRE2_strict(&opts))
+                    Perl_croak(aTHX_ "re::engine::PCRE2 strict: code blocks are not supported");
                 DEBUG_r(PerlIO_printf(Perl_debug_log,
                     "PCRE2 op_comp: codeblock. fallback to core\n"));
                 return Perl_re_op_compile
@@ -505,22 +679,35 @@ PCRE2_op_comp(pTHX_ SV ** const patternp, int pat_count,
         }
         if (can_concat)
             pattern = concat;
-        else
+        else {
+            struct PCRE2_opts opts;
+            PCRE2_read_opts(aTHX_ &opts);
+            if (PCRE2_strict(&opts))
+                Perl_croak(aTHX_ "re::engine::PCRE2 strict: can not join the parts of the pattern");
             return Perl_re_op_compile(aTHX_ patternp, pat_count, expr,
                                       &PL_core_reg_engine,
                                       old_re, is_bare_re, orig_rx_flags, pm_flags);
+        }
     } else {
-        pattern = *patternp;
+        SV *re = pattern = *patternp;
+        /* foo =~ $qr: use the regexp itself, with its options, as perl
+           does, and do not compile it again */
+        if (SvROK(re))
+            re = SvRV(re);
+        if (SvTYPE(re) == SVt_REGEXP) {
+            if (is_bare_re)
+                *is_bare_re = TRUE;
+            SvREFCNT_inc_simple_void_NN(re);
+            return (REGEXP*)re;
+        }
     }
     DEBUG_r(PerlIO_printf(Perl_debug_log,
         "PCRE2 op_comp: \"%" SVf "\" 0x%x 0x%x\n", SVfARG(pattern),
         orig_rx_flags, pm_flags));
-#if PERL_VERSION == 18
-    /* intflags missing */
-    return PCRE2_comp(aTHX_ pattern, orig_rx_flags);
-#else
-    return PCRE2_comp(aTHX_ pattern, orig_rx_flags?orig_rx_flags:pm_flags);
-#endif
+    /* Not the other bits of pm_flags, like PMf_GLOBAL, which are the same as
+       RXf_IS_ANCHORED on some perls */
+    return PCRE2_comp(aTHX_ pattern,
+                      orig_rx_flags | (pm_flags & RXf_PMf_COMPILETIME));
 }
 #endif
 
@@ -655,12 +842,26 @@ PCRE2_exec(pTHX_ REGEXP * const rx, char *stringarg, char *strend,
         options |= PCRE2_NOTEMPTY_ATSTART;
 
     assert(ridata->match_data);
-    if (ri == ridata->ri_utf ? ridata->utf_jit : ridata->bytes_jit)
-        rc = (I32)pcre2_jit_match(ri, (PCRE2_SPTR8)subject, length, offset,
-                                  options, ridata->match_data, match_context);
-    else
-        rc = (I32)pcre2_match(ri, (PCRE2_SPTR8)subject, length, offset,
-                              options, ridata->match_data, match_context);
+    rc = PCRE2_ERROR_NOMATCH;
+    if (ridata->dfa) {
+        int workspace[PCRE2_DFA_WORKSPACE];
+        rc = (I32)pcre2_dfa_match(ri, (PCRE2_SPTR8)subject, length, offset,
+                                  options, ridata->match_data, ridata->mcontext,
+                                  workspace, PCRE2_DFA_WORKSPACE);
+        /* The first match is the longest, the others are no captures.
+           0 is for more matches than the ovector can hold. */
+        if (rc >= 0)
+            rc = 1;
+    }
+    /* Patterns which the DFA matcher does not support are backtracked */
+    if (rc < 0 && (!ridata->dfa || rc != PCRE2_ERROR_NOMATCH)) {
+        if (ri == ridata->ri_utf ? ridata->utf_jit : ridata->bytes_jit)
+            rc = (I32)pcre2_jit_match(ri, (PCRE2_SPTR8)subject, length, offset,
+                                      options, ridata->match_data, ridata->mcontext);
+        else
+            rc = (I32)pcre2_match(ri, (PCRE2_SPTR8)subject, length, offset,
+                                  options, ridata->match_data, ridata->mcontext);
+    }
 
     /* Matching failed */
     if (rc < 0) {
@@ -770,6 +971,8 @@ PCRE2_dupe(pTHX_ REGEXP * const rx, CLONE_PARAMS *param)
     ridata->ri = old->ri == old->ri_utf ? ridata->ri_utf : ridata->ri_bytes;
     if (old->ccontext)
         ridata->ccontext = pcre2_compile_context_copy(old->ccontext);
+    if (old->mcontext)
+        ridata->mcontext = pcre2_match_context_copy(old->mcontext);
     ridata->match_data = pcre2_match_data_create_from_pattern(ridata->ri, NULL);
     return ridata;
 }
@@ -885,26 +1088,62 @@ DECL_U32_PATTERN_INFO(rx, firstcodeunit, FIRSTCODEUNIT)
 DECL_U32_PATTERN_INFO(rx, hasbackslashc, HASBACKSLASHC)
 #endif
 DECL_U32_PATTERN_INFO(rx, hascrorlf, HASCRORLF)
-#ifdef PCRE2_INFO_HEAPLIMIT
-DECL_U32_PATTERN_INFO(rx, heaplimit, HEAPLIMIT)
-#endif
 DECL_U32_PATTERN_INFO(rx, jchanged, JCHANGED)
 DECL_U32_PATTERN_INFO(rx, lastcodetype, LASTCODETYPE)
 DECL_U32_PATTERN_INFO(rx, lastcodeunit, LASTCODEUNIT)
 DECL_U32_PATTERN_INFO(rx, matchempty, MATCHEMPTY)
-DECL_U32_PATTERN_INFO(rx, matchlimit, MATCHLIMIT)
 DECL_U32_PATTERN_INFO(rx, maxlookbehind, MAXLOOKBEHIND)
 DECL_U32_PATTERN_INFO(rx, minlength, MINLENGTH)
 DECL_U32_PATTERN_INFO(rx, namecount, NAMECOUNT)
 DECL_U32_PATTERN_INFO(rx, nameentrysize, NAMEENTRYSIZE)
 DECL_U32_PATTERN_INFO(rx, newline, NEWLINE)
-DECL_U32_PATTERN_INFO(rx, recursionlimit, RECURSIONLIMIT)
 
 DECL_UV_PATTERN_INFO(rx, size, SIZE)
 DECL_UV_PATTERN_INFO(rx, jitsize, JITSIZE)
 #ifdef PCRE2_INFO_FRAMESIZE
 DECL_UV_PATTERN_INFO(rx, framesize, FRAMESIZE)
 #endif
+
+/* Get or set a limit of the match context. The value is the one set in the
+ * pattern like (*LIMIT_MATCH=n), else the one set by the option of use
+ * re::engine::PCRE2 or by this method, else undef. */
+static void
+PCRE2_limit(pTHX_ REGEXP * const rx, const int limit, SV * const value,
+            SV ** const retp)
+{
+    regexp *re = RegSV(rx);
+    struct re_engine_pcre2_data *ridata = re->pprivate;
+    static const char * const names[] = {
+        "matchlimit", "depthlimit", "heaplimit", "offsetlimit"
+    };
+    int info = -1;
+    uint32_t in_pattern;
+
+    if (value) {
+        int rc;
+#ifdef PCRE2_USE_OFFSET_LIMIT
+        if (limit == PCRE2_LIMIT_OFFSET && !(re->intflags & PCRE2_USE_OFFSET_LIMIT))
+            Perl_croak(aTHX_ "offsetlimit needs a pattern compiled with "
+                       "use re::engine::PCRE2 offsetlimit => N");
+#endif
+        rc = PCRE2_set_limit(ridata, limit, SvUV(value));
+        if (rc)
+            Perl_croak(aTHX_ "%s is not supported by this libpcre2-8", names[limit]);
+    }
+    switch (limit) {
+    case PCRE2_LIMIT_MATCH: info = PCRE2_INFO_MATCHLIMIT; break;
+    case PCRE2_LIMIT_DEPTH: info = PCRE2_INFO_RECURSIONLIMIT; break;
+#ifdef PCRE2_INFO_HEAPLIMIT
+    case PCRE2_LIMIT_HEAP: info = PCRE2_INFO_HEAPLIMIT; break;
+#endif
+    }
+    if (info >= 0 && pcre2_pattern_info(ridata->ri, info, &in_pattern) == 0)
+        *retp = sv_2mortal(newSVuv(in_pattern));
+    else if (ridata->limits_set & (1 << limit))
+        *retp = sv_2mortal(newSVuv(ridata->limits[limit]));
+    else
+        *retp = &PL_sv_undef;
+}
 
 MODULE = re::engine::PCRE2	PACKAGE = re::engine::PCRE2	PREFIX = PCRE2_
 PROTOTYPES: ENABLE
@@ -994,17 +1233,11 @@ U32
 PCRE2_hascrorlf(REGEXP *rx)
 
 void
-heaplimit(REGEXP *rx, U32 value=0)
+heaplimit(REGEXP *rx, ...)
+PROTOTYPE: $;$
 PPCODE:
-#ifdef PCRE2_INFO_HEAPLIMIT
-    if (items == 2 && match_context)
-        pcre2_set_heap_limit(match_context, (PCRE2_SIZE)value);
-    mXPUSHu(PCRE2_heaplimit(rx));
-#else
-    PERL_UNUSED_VAR(rx);
-    PERL_UNUSED_VAR(value);
-    XSRETURN_UNDEF;
-#endif
+    PCRE2_limit(aTHX_ rx, PCRE2_LIMIT_HEAP, items > 1 ? ST(1) : NULL, &ST(0));
+    XSRETURN(1);
 
 U32
 PCRE2_jchanged(REGEXP *rx)
@@ -1024,17 +1257,12 @@ PCRE2_lastcodeunit(REGEXP *rx)
 U32
 PCRE2_matchempty(REGEXP *rx)
 
-U32
-matchlimit(REGEXP *rx, U32 value=0)
-CODE:
-    PERL_UNUSED_VAR(value);
-    if (items == 2)
-        croak("matchlimit setter nyi");
-    RETVAL = PCRE2_matchlimit(rx);
-    if (RETVAL == (U32)-1)
-        XSRETURN_UNDEF;
-OUTPUT:
-    RETVAL
+void
+matchlimit(REGEXP *rx, ...)
+PROTOTYPE: $;$
+PPCODE:
+    PCRE2_limit(aTHX_ rx, PCRE2_LIMIT_MATCH, items > 1 ? ST(1) : NULL, &ST(0));
+    XSRETURN(1);
 
 U32
 PCRE2_maxlookbehind(REGEXP *rx)
@@ -1067,37 +1295,22 @@ PPCODE:
 U32
 PCRE2_newline(REGEXP *rx)
 
-U32
-recursionlimit(REGEXP *rx, U32 value=0)
-CODE:
-    if (items == 2 && match_context)
-        /* name changed from set_recursion_limit at Mar 12 2017 with 10.30 */
-#if PCRE2_MINOR>=30 && defined(pcre2_code_copy_with_tables)
-        pcre2_set_depth_limit(match_context, (PCRE2_SIZE)value);
-#else
-        pcre2_set_recursion_limit(match_context, (PCRE2_SIZE)value);
-#endif
-    RETVAL = PCRE2_recursionlimit(rx);
-    if (RETVAL == (U32)-1)
-        XSRETURN_UNDEF;
-OUTPUT:
-    RETVAL
+void
+depthlimit(REGEXP *rx, ...)
+PROTOTYPE: $;$
+ALIAS:
+    recursionlimit = 1
+PPCODE:
+    PERL_UNUSED_VAR(ix);
+    PCRE2_limit(aTHX_ rx, PCRE2_LIMIT_DEPTH, items > 1 ? ST(1) : NULL, &ST(0));
+    XSRETURN(1);
 
-# better check with rx->alloptions & PCRE2_USE_OFFSET_LIMIT
-U32
-offsetlimit(U32 value=0)
-CODE:
-    if (match_context) {
-        if (items == 1)
-            pcre2_set_offset_limit(match_context, (PCRE2_SIZE)value);
-#ifdef USE_MATCH_CONTEXT
-        RETVAL = match_context->offset_limit;
-#endif
-    } else {
-        XSRETURN_UNDEF;
-    }
-OUTPUT:
-    RETVAL
+void
+offsetlimit(REGEXP *rx, ...)
+PROTOTYPE: $;$
+PPCODE:
+    PCRE2_limit(aTHX_ rx, PCRE2_LIMIT_OFFSET, items > 1 ? ST(1) : NULL, &ST(0));
+    XSRETURN(1);
 
 void
 PCRE2_JIT(...)

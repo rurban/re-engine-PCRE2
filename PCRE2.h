@@ -72,6 +72,7 @@ struct re_engine_pcre2_data {
     pcre2_code *ri_utf;      /* for UTF-8 subjects */
     pcre2_match_data *match_data;
     pcre2_compile_context *ccontext; /* NULL for the defaults */
+    pcre2_match_context *mcontext;   /* NULL for the defaults */
     U32 bytes_options;       /* compile options of ri_bytes */
     U32 utf_options;         /* compile options of ri_utf */
     U8 bytes_state;
@@ -79,4 +80,14 @@ struct re_engine_pcre2_data {
     bool bytes_jit;
     bool utf_jit;
     bool pat_utf8;           /* the pattern is UTF-8 */
+    bool nojit;              /* use re::engine::PCRE2 jit => 0 */
+    bool dfa;                /* use re::engine::PCRE2 dfa => 1 */
+    U8 limits_set;           /* bits PCRE2_LIMIT_* of the limits set in mcontext */
+    UV limits[4];            /* their values */
 };
+
+/* The limits of the match context */
+#define PCRE2_LIMIT_MATCH  0
+#define PCRE2_LIMIT_DEPTH  1
+#define PCRE2_LIMIT_HEAP   2
+#define PCRE2_LIMIT_OFFSET 3

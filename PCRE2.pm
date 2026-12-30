@@ -12,20 +12,37 @@ our @ISA = 'Regexp';
 
 XSLoader::load(__PACKAGE__, $XS_VERSION);
 
-# set'able via import
-our @CONTEXT_OPTIONS = qw(
+# The options of import, kept in %^H for the patterns compiled in its scope
+our @OPTIONS = qw(
   bsr max_pattern_length newline parenslimit
-  matchlimit offsetlimit recursionlimit heaplimit
+  matchlimit depthlimit recursionlimit heaplimit offsetlimit
+  jit dfa strict
 );
+my %OPTIONS = map { $_ => 1 } @OPTIONS;
 
-# TODO: set context options, and save prev. ones for unimport.
-# compile-ctx and match-ctx (see above: @CONTEXT_OPTIONS)
 sub import {
+  my $class = shift;
+  if (@_) {
+    require Carp;
+    Carp::croak("use re::engine::PCRE2 needs OPTION => VALUE pairs") if @_ % 2;
+  }
+  while (@_) {
+    my ($opt, $value) = splice(@_, 0, 2);
+    (my $name = $opt) =~ s/^-//;
+    $name = 'depthlimit' if $name eq 'recursionlimit';
+    Carp::croak("Unknown option $opt of re::engine::PCRE2") unless $OPTIONS{$name};
+    Carp::croak("re::engine::PCRE2 option $opt needs an integer >= 0")
+      unless defined $value and $value =~ /^[0-9]+\z/;
+    $^H{"re::engine::PCRE2/$name"} = $value;
+    $^H{'re::engine::PCRE2/opts'} = 1;
+  }
   $^H{regcomp} = re::engine::PCRE2::ENGINE();
 }
 
 sub unimport {
-  delete $^H{regcomp} if $^H{regcomp} == re::engine::PCRE2::ENGINE();
+  delete $^H{regcomp}
+    if exists $^H{regcomp} and $^H{regcomp} == re::engine::PCRE2::ENGINE();
+  delete @^H{ grep m{^re::engine::PCRE2/}, keys %^H };
 }
 
 1;
@@ -176,11 +193,12 @@ character, or \r or \n.
 
 =item heaplimit (RX, [INT])
 
-Get or set the backtracking heap limit in a match context.  If the
-option is not set, build-time 'HEAPLIMIT' option is in effect, which
-is 20000000.  See L</config (OPTION)>.  Added only since 10.30, with
-earlier versions it will return undef.  The setter method is not yet
-implemented.
+Get or set the backtracking heap limit in KiB of the match context of
+the pattern. The getter returns the limit set in the pattern with
+C<(*LIMIT_HEAP=nnnn)>, else the one set with L</import> or this method,
+else undef, for the build-time 'HEAPLIMIT' option, 20000000. See
+L</config (OPTION)>. Only since 10.30, the setter dies with earlier
+versions.
 
 =item jchanged (RX)
 
@@ -220,10 +238,12 @@ string. PCRE2 takes a cautious approach and returns 1 in such cases.
 
 =item matchlimit (RX, [INT])
 
-Get or set the match_limit match context.  Corresponds to the
-pcre-specific C<(*LIMIT_MATCH=nnnn)> option. If the option is not set,
-build-time 'MATCHLIMIT' option is in effect, which is 10000000.
-See L</config (OPTION)>.
+Get or set the match_limit of the match context of the pattern. The
+getter returns the limit set in the pattern with C<(*LIMIT_MATCH=nnnn)>,
+else the one set with L</import> or this method, else undef, for the
+build-time 'MATCHLIMIT' option, 10000000. See L</config (OPTION)>.
+A match which exceeds the limit dies with "PCRE2 match error: match
+limit exceeded".
 
 =item maxlookbehind (RX)
 
@@ -269,20 +289,28 @@ The entry size depends on the length of the longest name.
 
 The nametable itself is not yet returned.
 
-=item newline (RX, [INT]))
+=item newline (RX)
 
-Get or set the newline regime.
+Get the newline regime.
 The default is the build-time 'NEWLINE' option, i.e. 2 on non-windows systems.
-See L</config (OPTION)>.
-The setter method is not yet implemented.
+See L</config (OPTION)>. Set it with the newline option of L</import>.
+
+=item depthlimit (RX, [INT])
 
 =item recursionlimit (RX, [INT])
 
-Get or set a recursion limit, i.e. the pcre specific
-C<(*LIMIT_RECURSION=nnnn)> option.
-The default is the build-time 'RECURSIONLIMIT' option.
-See L</config (OPTION)>.
-The setter method is not yet implemented.
+Get or set the depth limit of the match context of the pattern, which
+was called recursion limit before 10.30. The getter returns the limit
+set in the pattern with C<(*LIMIT_DEPTH=nnnn)>, else the one set with
+L</import> or this method, else undef, for the build-time 'DEPTHLIMIT'
+option. See L</config (OPTION)>.
+
+=item offsetlimit (RX, [INT])
+
+Get or set the offset limit of the match context of the pattern: how
+far in the subject an unanchored match may start. Only for patterns
+compiled in the scope of C<use re::engine::PCRE2 offsetlimit =E<gt> N>,
+which sets PCRE2_USE_OFFSET_LIMIT. Returns undef if not set.
 
 =item size (RX)
 
@@ -301,38 +329,47 @@ alter the value returned by this option.
 
 =over
 
-=item import
+=item import (OPTION => INT, ...)
 
-import lexically sets the PCRE2 engine to be active.
+import lexically sets the PCRE2 engine to be active, and the options for
+the patterns compiled in its scope. The options of an outer scope stay
+in effect. The names may have a leading C<->, like C<-strict =E<gt> 1>.
 
-import will later accept compile context options.
-See L<PCRE2 NATIVE API COMPILE CONTEXT FUNCTIONS|http://www.pcre.org/current/doc/html/pcre2api.html#SEC4>.
+    use re::engine::PCRE2 matchlimit => 100_000, strict => 1;
 
-  bsr            => INT (default: 1)
+The options of the compile context, see L<PCRE2 NATIVE API COMPILE
+CONTEXT FUNCTIONS|http://www.pcre.org/current/doc/html/pcre2api.html#SEC4>:
+
+  bsr            => INT  1 for \R matching any Unicode line ending,
+                         2 for only CR, LF, or CRLF (default: 1)
   max_pattern_length => INT
-  newline        => INT (default: 2)
-  parenslimit    => INT (default: 250)
-  matchlimit     => INT (default: 10000000)
-  offsetlimit    => INT (default: ?)
-  recursionlimit => INT (default: 10000000) i.e. the depthlimit
-  heaplimit      => INT (default: 20000000) ony since 10.30
+  newline        => INT  see config NEWLINE below (default: 2)
+  parenslimit    => INT  nesting depth of parentheses (default: 250)
+
+The options of the match context, see L<PCRE2 NATIVE API MATCH
+CONTEXT FUNCTIONS|http://www.pcre.org/current/doc/html/pcre2api.html#SEC5>,
+and the methods of the same name:
+
+  matchlimit     => INT  (default: 10000000)
+  depthlimit     => INT  (default: 10000000), also recursionlimit
+  heaplimit      => INT  in KiB (default: 20000000), since 10.30
+  offsetlimit    => INT  how far in the subject a match may start
+
+And for the engine:
+
+  jit    => 0  Do not use the JIT compiler.
+  dfa    => 1  Match with pcre2_dfa_match(): the longest of the matches
+               at the leftmost position, and no captures. Patterns which
+               the DFA matcher does not support, like ones with back
+               references, are matched as usual.
+  strict => 1  Die instead of falling back to the core regex engine for
+               patterns or modifiers which PCRE2 does not support, with
+               the reason, e.g. the PCRE2 compilation error.
 
 =item unimport
 
-unimport sets the regex engine to the previous one.
-If PCRE2 with the previous context options.
-
-=item offsetlimit ([INT])
-
-Get or set the offset_limit in the match context.
-The method is not yet implemented.
-
-=item parenslimit ([INT])
-
-Get or set the parens_nest_limit in the match context.
-The default is the build-time 'PARENSLIMIT' option, 250.
-See L</config (OPTION)>.
-The method is not yet implemented.
+unimport sets the regex engine to the previous one, and deletes the
+options.
 
 =item ENGINE
 
